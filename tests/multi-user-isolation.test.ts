@@ -1017,7 +1017,8 @@ describe.each(['session', 'key'] as const)('Bob, signed in by %s, against Alice'
 	it('sees only his own posts, accounts and brands on the calendar', async () => {
 		const event = {
 			locals: { db, env: TEST_ENV, user: bob },
-			url: new URL('https://cogsend.example/calendar?view=month')
+			url: new URL('https://cogsend.example/calendar?view=month'),
+			depends: () => {}
 		};
 		const loaded = (await calendarPage.load(event as never)) as Record<string, unknown>;
 		expect(loaded.loadFailed).toBe(false);

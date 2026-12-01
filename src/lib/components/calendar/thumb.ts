@@ -4,19 +4,20 @@ import {
 	imageUrl,
 	isVideoMedia,
 	mediaUrl,
+	thumbnailUrl,
 	type MediaShape
 } from '#lib/domain/media-layout.js';
 
 export type Thumb = { url: string | null; video: boolean };
 
-/** The first attachment as a small picture: an image's light copy, a video's chosen cover. */
+/** The first attachment as a small picture: an image's thumbnail, a video's chosen cover. */
 export function thumbOf(media: CalendarMedia[] | undefined): Thumb | null {
 	const first = media?.find((m) => m.storageKey);
 	if (!first) return null;
 	const shape = first as MediaShape;
 	return isVideoMedia(first)
 		? { url: coverUrl(shape), video: true }
-		: { url: imageUrl(shape), video: false };
+		: { url: thumbnailUrl(shape), video: false };
 }
 
 /** Full-size sources for the preview window. */

@@ -402,7 +402,8 @@ describe('calendar load', () => {
 		};
 		const result = (await calendarLoad({
 			locals: { db, env: TEST_ENV, user },
-			url: new URL('http://localhost/calendar?date=2026-10-28&brand=jobjob')
+			url: new URL('http://localhost/calendar?date=2026-10-28&brand=jobjob'),
+			depends: () => {}
 		} as never)) as LoadResult;
 		expect(result.loadFailed).toBe(false);
 		expect(result.timeZone).toBe(TORONTO);

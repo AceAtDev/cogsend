@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
-	import { goto, invalidateAll, replaceState } from '$app/navigation';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { goto, invalidate, invalidateAll, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
 		CalendarClock,
@@ -82,6 +82,8 @@
 	let renderEnd = $state('');
 	let extraItems = $state<CalendarItem[]>([]);
 	let extraMedia = $state<Record<string, CalendarMedia[]>>({});
+	// Where a post was just moved to, shown at once while the move saves and the page reloads.
+	const movedTo = new SvelteMap<string, number>();
 
 	const tz = $derived(data.timeZone);
 	const query = $derived(data.query);
@@ -115,8 +117,9 @@
 		allItems.flatMap((item) => {
 			const channel = channelById.get(item.connectionId);
 			if (!channel) return [];
-			const { key, minutes } = zonedParts(item.at, tz);
-			return [{ ...item, channel, day: key, hour: Math.floor(minutes / 60) }];
+			const at = movedTo.get(item.id) ?? item.at;
+			const { key, minutes } = zonedParts(at, tz);
+			return [{ ...item, at, channel, day: key, hour: Math.floor(minutes / 60) }];
 		})
 	);
 	const byDay = $derived.by(() => {
@@ -430,6 +433,8 @@
 	$effect(() => {
 		const d = data;
 		untrack(() => {
+			const dirty = dirtyDays;
+			dirtyDays = null;
 			const cameFromWeek = lastView !== 'month';
 			lastView = d.query.view;
 			if (d.query.view !== 'month') return;
@@ -455,6 +460,10 @@
 			if (d.range.start < renderStart) renderStart = d.range.start;
 			if (d.range.end > renderEnd) renderEnd = d.range.end;
 			covered = { start: renderStart, end: renderEnd };
+			if (dirty) {
+				refetchWeeks(d.range, d.timeZone, dirty);
+				return;
+			}
 			const gen = ++fetchGen;
 			const outside = [...spans(renderStart, d.range.start), ...spans(d.range.end, renderEnd)];
 			void Promise.all(outside.map(([a, b]) => fetchRange(a, b)))
@@ -466,6 +475,41 @@
 				.catch(() => {});
 		});
 	});
+
+	/**
+	 * After an action: the page's own range just reloaded, so of the weeks the
+	 * month fetched past it, only those holding a changed day are fetched again.
+	 * Growth loads still in flight are left to land, so the generation stays.
+	 */
+	function refetchWeeks(range: { start: string; end: string }, zone: string, dirty: Set<string>) {
+		const dayOf = (item: CalendarItem) => zonedParts(item.at, zone).key;
+		const outside = (day: string) => day < range.start || day >= range.end;
+		// The page's data is the truth inside its range; a copy fetched earlier is not.
+		extraItems = extraItems.filter((i) => outside(dayOf(i)));
+		const starts = new Set(
+			[...dirty]
+				.filter((day) => day >= renderStart && day < renderEnd && outside(day))
+				.map((day) => weekStart(day))
+		);
+		if (!starts.size) return;
+		const parts = [...starts].map((start) => [start, addDays(start, 7)] as const);
+		const inParts = (item: CalendarItem) => {
+			const day = dayOf(item);
+			return parts.some(([a, b]) => day >= a && day < b);
+		};
+		const gen = fetchGen;
+		weeksRefetch = Promise.all(parts.map(([a, b]) => fetchRange(a, b)))
+			.then((found) => {
+				if (gen !== fetchGen) return;
+				const fresh = found.flatMap((f) => f.items);
+				const ids = new Set(fresh.map((i) => i.id));
+				extraItems = [...extraItems.filter((i) => !ids.has(i.id) && !inParts(i)), ...fresh];
+				extraMedia = Object.assign({}, extraMedia, ...found.map((f) => f.media));
+			})
+			.catch(() => {
+				// The week keeps what it showed; the next reload of the page fills it.
+			});
+	}
 
 	onDestroy(() => {
 		if (readFrame) cancelAnimationFrame(readFrame);
@@ -662,15 +706,52 @@
 		undoTimer = next ? setTimeout(() => (undo = null), 8000) : null;
 	}
 
+	// Days an action changed, read by the reload so it refetches only the weeks that hold them.
+	let dirtyDays: Set<string> | null = null;
+	let weeksRefetch: Promise<void> | null = null;
+
+	function daysOf(ids: Iterable<string>): string[] {
+		const wanted = new Set(ids);
+		return items.filter((i) => wanted.has(i.id)).map((i) => i.day);
+	}
+
+	/** Puts each post at its new time on screen now; the days it leaves and lands on. */
+	function showMoves(moves: Move[]): string[] {
+		const days = daysOf(moves.map((m) => m.id));
+		for (const m of moves) {
+			movedTo.set(m.id, m.to);
+			days.push(zonedParts(m.to, tz).key);
+		}
+		return days;
+	}
+
+	/**
+	 * Reloads what an action changed: the page's own range, and any week the
+	 * month fetched past it that holds one of `days`. The layout, with the
+	 * header's Review count, reloads only when `review` says it could change.
+	 */
+	async function refresh(days: Iterable<string>, opts: { review?: boolean; moves?: Move[] } = {}) {
+		dirtyDays = new Set(days);
+		weeksRefetch = null;
+		await (opts.review ? invalidateAll() : invalidate('app:calendar'));
+		await tick();
+		await weeksRefetch;
+		// Only a position still as this action left it: a later move of the same post keeps its own.
+		for (const m of opts.moves ?? []) if (movedTo.get(m.id) === m.to) movedTo.delete(m.id);
+	}
+
 	async function reschedule(item: ViewItem, runAt: number, fromDrag: boolean): Promise<boolean> {
 		busy = true;
 		detailError = null;
 		const from = item.at;
+		const move = { id: item.id, to: runAt };
+		const days = showMoves([move]);
 		const problem = await bulk(
 			reschedulePayload([item.id], runAt, true),
 			'Could not reschedule'
 		).finally(() => (busy = false));
 		if (problem) {
+			if (movedTo.get(item.id) === runAt) movedTo.delete(item.id);
 			if (fromDrag) showToast(problem, 'error');
 			else detailError = problem;
 			return false;
@@ -686,7 +767,7 @@
 				: null
 		);
 		if (!undoable) showToast(`Moved to ${formatDateTime(runAt, tz)}`);
-		await invalidateAll();
+		await refresh(days, { moves: [move] });
 		return true;
 	}
 
@@ -694,6 +775,7 @@
 		const current = undo;
 		if (!current) return;
 		offerUndo(null);
+		const days = showMoves(current.moves);
 		const problem = await applyMoves(current.moves, 'Could not undo');
 		if (problem) showToast(problem, 'error');
 		else
@@ -702,7 +784,7 @@
 					? `Moved back to ${formatDateTime(current.moves[0].to, tz)}`
 					: `Moved ${current.moves.length} posts back`
 			);
-		await invalidateAll();
+		await refresh(days, { moves: current.moves });
 	}
 
 	/** Reschedules each item to its own instant, one call per shared minute; the first problem, else null. */
@@ -743,7 +825,7 @@
 		}
 		showToast(`${item.status === 'failed' ? 'Removed' : 'Cancelled'} ${channelName(item)}`);
 		openId = null;
-		await invalidateAll();
+		await refresh([item.day], { review: item.status === 'review' });
 	}
 
 	async function retry(item: ViewItem) {
@@ -754,7 +836,7 @@
 		);
 		if (problem) detailError = problem;
 		else showToast(`Retrying ${channelName(item)}`);
-		await invalidateAll();
+		await refresh([item.day]);
 	}
 
 	type Drop = { day: string; hour: number | null };
@@ -1206,6 +1288,7 @@
 		if (!moves.length) return;
 		bulkBusy = true;
 		const before = new Map(items.map((i) => [i.id, i.at]));
+		const days = showMoves(moves);
 		const problem = await applyMoves(moves, 'Could not reschedule').finally(
 			() => (bulkBusy = false)
 		);
@@ -1217,7 +1300,7 @@
 			offerUndo(back.length ? { moves: back, label: `${verb} ${count(moves.length)}` } : null);
 			if (!back.length) showToast(`${verb} ${count(moves.length)}`);
 		}
-		await invalidateAll();
+		await refresh(days, { moves });
 	}
 
 	async function postReview(
@@ -1271,7 +1354,7 @@
 		bulkBusy = false;
 		if (made) showToast(`Duplicated ${count(made)} as draft${made === 1 ? '' : 's'}`);
 		if (problem) showToast(problem, 'error');
-		await invalidateAll();
+		await refresh([]);
 	}
 
 	function proposeSpread() {
@@ -1367,6 +1450,7 @@
 	let filterMenuOpen = $state(false);
 
 	async function approve(ids: string[]) {
+		const days = daysOf(ids);
 		bulkBusy = true;
 		const problem = await postReview('approve', { deliveryIds: ids }).finally(
 			() => (bulkBusy = false)
@@ -1377,13 +1461,14 @@
 			showToast(`Approved ${count(ids.length)}`);
 			for (const id of ids) selected.delete(id);
 		}
-		await invalidateAll();
+		await refresh(days, { review: true });
 	}
 
 	async function confirmBulk() {
 		const current = bulkConfirm;
 		if (!current) return;
 		if (current.kind === 'approve-now') return approve(current.ids);
+		const days = daysOf(current.ids);
 		bulkBusy = true;
 		const problem =
 			current.kind === 'reject'
@@ -1402,7 +1487,7 @@
 			);
 			for (const id of current.ids) selected.delete(id);
 		}
-		await invalidateAll();
+		await refresh(days, { review: true });
 	}
 
 	async function retrySelected() {
@@ -1411,7 +1496,7 @@
 		const problem = await inChunks('retry', ids, 'Retry failed').finally(() => (bulkBusy = false));
 		if (problem) showToast(problem, 'error');
 		else showToast(`Retrying ${count(ids.length)}`);
-		await invalidateAll();
+		await refresh(daysOf(ids));
 	}
 
 	const barButton =

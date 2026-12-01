@@ -12,7 +12,9 @@ import { loadCalendar } from '#lib/server/calendar.js';
 import { calendarOpenSlots, type CalendarSlot } from '#lib/server/posting-slots.js';
 import { requireUser } from '#lib/server/require.js';
 
-export const load: PageServerLoad = async ({ locals, url }) => {
+export const load: PageServerLoad = async ({ locals, url, depends }) => {
+	// The page's own actions reload this alone, not the layout with it.
+	depends('app:calendar');
 	const user = requireUser(locals.user);
 	const timeZone = safeTimeZone(user.timezone);
 	const now = new Date();

@@ -96,6 +96,16 @@ export function imageUrl(m: MediaShape, base = MEDIA_BASE): string {
 	return v ? `${mediaUrl(m, base)}?preview=${v}` : mediaUrl(m, base);
 }
 
+/**
+ * An image drawn a few dozen pixels wide: the 160px copy where the deployment
+ * can make one, else the composer's preview, else the original (the route
+ * picks). Images that arrive through the API or MCP have no preview, so without
+ * this a calendar month loads every original.
+ */
+export function thumbnailUrl(m: { storageKey: string }, base = MEDIA_BASE): string {
+	return `${mediaUrl(m, base)}?thumb=1`;
+}
+
 /** A video's chosen cover, versioned so a new one is not served from cache. */
 export function coverUrl(m: MediaShape, base = MEDIA_BASE): string | null {
 	const v = m.meta?.cover?.v;

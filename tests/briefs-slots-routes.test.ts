@@ -275,7 +275,8 @@ describe('calendar open slots', () => {
 		const load = (search: string) =>
 			calendarPage.load({
 				locals: { db, env: TEST_ENV, user },
-				url: new URL(`https://cogsend.example/calendar?view=week&date=2026-11-02${search}`)
+				url: new URL(`https://cogsend.example/calendar?view=week&date=2026-11-02${search}`),
+				depends: () => {}
 			} as never) as Promise<{ openSlots: Array<{ connectionId: string; at: number }> }>;
 		const week = await load('');
 		// 05:00 has passed (it is 07:00), 18:00 is taken: only 09:00 is open.

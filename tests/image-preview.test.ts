@@ -3,9 +3,15 @@ import { eq } from 'drizzle-orm';
 import { newId, type AppDb } from '#lib/server/db/client.js';
 import { draftMedia, drafts, users } from '#lib/server/db/schema.js';
 import { createTestDb, createTestMedia } from '#lib/server/db/test.js';
-import { deleteMediaObjects, jpegKey, previewKey } from '#lib/server/media.js';
+import {
+	deleteMediaObjects,
+	jpegKey,
+	previewKey,
+	thumbCacheKey,
+	type ImageResizer
+} from '#lib/server/media.js';
 import { buildNormalizedPost } from '#lib/server/publish.js';
-import { imageUrl } from '#lib/domain/media-layout.js';
+import { imageUrl, thumbnailUrl } from '#lib/domain/media-layout.js';
 import { POST as mediaPOST } from '../src/routes/api/drafts/[id]/media/+server';
 import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+server';
 import { GET as mediaGET } from '../src/routes/api/media/[key]/+server';
@@ -19,10 +25,11 @@ describe('image previews', () => {
 	let userId: string;
 	const media = createTestMedia();
 
+	let bindings: { IMAGES?: ImageResizer } = {};
 	const locals = () => ({
 		db,
 		media,
-		bindings: {},
+		bindings,
 		user: {
 			id: userId,
 			email: 'preview@localhost',
@@ -249,5 +256,52 @@ describe('image previews', () => {
 		const [copy] = await db.select().from(draftMedia).where(eq(draftMedia.draftId, draft.id));
 		expect(JSON.parse(copy.metaJson ?? '{}')).toEqual(item.meta);
 		expect(await media.get(jpegKey(copy.storageKey))).toEqual(JPEG);
+	});
+
+	describe('thumbnails', () => {
+		const SMALL = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9]);
+		const resizer: ImageResizer = {
+			input: () => ({
+				transform: () => ({
+					output: async () => ({ response: () => new Response(SMALL) })
+				})
+			})
+		};
+		afterAll(() => {
+			bindings = {};
+		});
+
+		it('serves the Images copy, else the preview, else the original', async () => {
+			const draftId = await freshDraft();
+			const [withPreview, without] = await upload(draftId, [
+				{ image: PNG, preview: new Blob([JPEG], { type: 'image/jpeg' }) },
+				{ image: PNG }
+			]);
+			expect(thumbnailUrl(without)).toBe(`/api/media/${without.storageKey}?thumb=1`);
+
+			bindings = {};
+			const preview = await serve(withPreview.storageKey, '?thumb=1');
+			expect(new Uint8Array(await preview.arrayBuffer())).toEqual(JPEG);
+			const original = await serve(without.storageKey, '?thumb=1');
+			expect(new Uint8Array(await original.arrayBuffer())).toEqual(PNG);
+
+			bindings = { IMAGES: resizer };
+			const small = await serve(without.storageKey, '?thumb=1');
+			expect(small.headers.get('Content-Type')).toBe('image/jpeg');
+			expect(new Uint8Array(await small.arrayBuffer())).toEqual(SMALL);
+			expect(await media.get(thumbCacheKey(without.storageKey))).toEqual(SMALL);
+		});
+
+		it("answers 404 for another account's file", async () => {
+			const draftId = await freshDraft();
+			const [item] = await upload(draftId, [{ image: PNG }]);
+			const res = (await mediaGET({
+				params: { key: item.storageKey },
+				url: new URL(`http://localhost/api/media/${item.storageKey}?thumb=1`),
+				request: new Request('http://localhost/x'),
+				locals: { ...locals(), user: { ...locals().user, id: newId() } }
+			} as never)) as Response;
+			expect(res.status).toBe(404);
+		});
 	});
 });
